@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>depage: dependency age and staleness, built with Blood</title>
+<meta name="description" content="depage reads package-lock.json, Cargo.lock and requirements.txt, counts pinned, ranged and unpinned entries, finds duplicate versions, and checks registries in parallel. Built in Blood.">
+<meta name="theme-color" content="#0c0c0c">
+<meta property="og:title" content="depage: how stale are your dependencies?">
+<meta property="og:description" content="Lockfile staleness checker built in Blood. Pinned, ranged, unpinned, duplicates, registry major lag.">
+<meta property="og:image" content="https://depage.frpboy.in/depage-card.png">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+:root{--bg:#0c0c0c;--panel:#151413;--border:#2c2c2c;--text:#ededed;--muted:#9f9f9f;--red:#dc213c}
+*{box-sizing:border-box}body{margin:0;background:linear-gradient(180deg,#0e0e0e,#0a0a0a);color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+main{max-width:880px;margin:0 auto;padding:40px 20px 64px}
+.eyebrow{color:var(--red);letter-spacing:.18em;font-size:12px;text-transform:uppercase}
+h1{font-size:40px;line-height:1.1;margin:14px 0}
+p{color:var(--muted);line-height:1.6}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:2px;padding:20px;margin:24px 0}
+textarea{width:100%;min-height:180px;background:#0c0c0c;color:var(--text);border:1px solid var(--border);border-radius:2px;padding:12px;font:inherit}
+button{background:var(--red);color:#fff;border:0;border-radius:2px;padding:12px 22px;font:inherit;text-transform:uppercase;letter-spacing:.12em;cursor:pointer;margin-top:14px}
+pre{white-space:pre-wrap;word-break:break-word;color:var(--text)}
+a{color:var(--red)}code{color:var(--text)}
+footer{color:var(--muted);font-size:13px;line-height:2}
+</style>
+</head>
+<body>
+<main>
+<div class="eyebrow">Depage / Built with Blood</div>
+<h1>How stale are your dependencies?</h1>
+<p>depage reads <code>package-lock.json</code>, <code>Cargo.lock</code> and <code>requirements.txt</code>: pinned, ranged and unpinned counts, the same package locked at multiple versions, and optional parallel registry checks for newer majors. Lockfiles carry no publish dates, so age is reported unknown offline instead of guessed. The CLI is the real tool; this page analyses pasted text in your browser only, nothing is uploaded.</p>
+<div class="panel">
+<label for="input">Paste a lockfile</label>
+<textarea id="input" placeholder="requests==2.31.0&#10;flask&gt;=2.0,&lt;3&#10;numpy"></textarea>
+<button id="run" type="button">Analyse</button>
+<pre id="out" aria-live="polite"></pre>
+</div>
+<div class="panel">
+<h2>CLI</h2>
+<p><code>depage package-lock.json</code><br><code>depage --registry Cargo.lock requirements.txt</code><br><code>depage --strict --json requirements.txt</code></p>
+<p>Exit 0 clean, 1 duplicates or stale, 2 usage error. Built on Blood 0.0.28 with certificate-validating TLS. Blood is still early pre-alpha, so use depage as a developer utility, not a production dependency or vulnerability scanner.</p>
+</div>
+<footer>
+<a href="https://github.com/frpboy/depage">GitHub</a> ·
+<a href="https://frpboy.hashnode.dev/what-is-blood-the-agent-first-language-from-the-opencode-team">What is Blood?</a> ·
+<a href="https://frpboy.in/blog/what-is-blood-agent-first-language-opencode-team">Blood on frpboy.in</a> ·
+<a href="https://racecheck.frpboy.in">racecheck</a>
+</footer>
+</main>
+<script>
+function classify(spec){spec=spec.trim();if(!spec||spec==="*"||spec==="latest")return"unpinned";if(/[\^~><| ]/.test(spec)||(spec.includes("=")&&!spec.startsWith("==")))return"range";return"pinned";}
+function parse(text){
+  const deps=[];
+  if(text.includes("[[package]]")){
+    let name="";let inPkg=false;
+    for(const raw of text.split("\n")){const line=raw.trim();
+      if(line==="[[package]]"){inPkg=true;name="";}
+      else if(line.startsWith("[[")){inPkg=false;}
+      else if(inPkg&&line.startsWith('name = "')){name=line.split('"')[1];}
+      else if(inPkg&&line.startsWith('version = "')&&name){deps.push({eco:"cargo",name,spec:line.split('"')[1]});name="";}}
+  }else if(text.includes('"lockfileVersion"')||text.includes('"node_modules/')){
+    let pending="";
+    for(const raw of text.split("\n")){const line=raw.trim();
+      if(line.includes('"node_modules/')){let full=line.split('"node_modules/')[1].split('"')[0];const i=full.lastIndexOf("/node_modules/");pending=i>=0?full.slice(i+14):full;
+        const m=line.match(/"version":\s*"([^"]+)"/);if(m){deps.push({eco:"npm",name:pending,spec:m[1]});pending="";}}
+      else if(pending&&line.startsWith('"version":')){deps.push({eco:"npm",name:pending,spec:line.split('"')[3]});pending="";}}
+  }else{
+    for(const raw of text.split("\n")){const line=raw.trim();
+      if(!line||line.startsWith("#")||line.startsWith("-"))continue;
+      const clean=line.split(";")[0].split(" #")[0].trim();
+      const m=clean.match(/^([A-Za-z0-9_.-]+)(\[[^\]]*\])?\s*(.*)$/);
+      if(m)deps.push({eco:"pypi",name:m[1],spec:(m[3]||"").trim()});}
+  }
+  return deps;
+}
+function analyse(){
+  const deps=parse(document.getElementById("input").value);
+  const out=document.getElementById("out");
+  if(!deps.length){out.textContent="No dependencies found. Paste package-lock.json, Cargo.lock or requirements.txt.";return;}
+  let pinned=0,ranged=0,unpinned=0;const versions={};
+  for(const d of deps){d.kind=classify(d.spec);d.version=d.kind==="pinned"?d.spec.replace(/^==?/,""):"";
+    if(d.kind==="pinned")pinned++;else if(d.kind==="range")ranged++;else unpinned++;
+    if(d.version){const k=d.eco+"/"+d.name;(versions[k]=versions[k]||new Set()).add(d.version);}}
+  const dupes=Object.keys(versions).filter(k=>versions[k].size>1);
+  let text=deps.length+" entries, "+pinned+" pinned, "+ranged+" ranged, "+unpinned+" unpinned, "+dupes.length+" duplicated\nage: unknown offline (lockfiles carry no publish dates); use the CLI --registry for major lag\n\n";
+  for(const d of deps)text+=d.eco+"/"+d.name+"  "+(d.spec||"(unpinned)")+"  "+d.kind+"\n";
+  if(dupes.length)text+="\nduplicated: "+dupes.join(", ")+"\n";
+  out.textContent=text;
+}
+document.getElementById("run").addEventListener("click",analyse);
+</script>
+</body>
+</html>

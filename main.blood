@@ -1,0 +1,667 @@
+namespace depage
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Dep {
+    pub name: str,
+    pub version: str,
+    pub spec: str,
+    pub kind: str,
+    pub ecosystem: str,
+    pub source: str,
+    pub latest: str,
+    pub stale: bool,
+    pub note: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Report {
+    pub total: u64,
+    pub unique: u64,
+    pub pinned: u64,
+    pub ranged: u64,
+    pub unpinned: u64,
+    pub duplicate_names: u64,
+    pub stale: u64,
+    pub registry_checked: u64,
+    pub age_note: str,
+    pub deps: Vec<Dep>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub inputs: Vec<str>,
+    pub output: str,
+    pub registry: bool,
+    pub strict: bool,
+    pub timeout_ms: u64,
+    pub max_checks: u64,
+    pub help: bool,
+    pub version: bool,
+    pub error: str,
+}
+
+pub fn usage() -> str {
+    "depage 0.1.0\n\nUsage:\n  depage [options] LOCKFILE [...]\n\nReport dependency age and staleness from package-lock.json, Cargo.lock\nand requirements.txt. Counts pinned, ranged and unpinned entries, finds\nthe same package locked at multiple versions, and can check registries\n(npm, crates.io, PyPI) in parallel for newer major versions.\n\nLockfiles carry no publish dates, so offline age is reported as unknown\ninstead of guessed. With --registry, stale means the registry latest\nmajor is ahead of the locked major.\n\nOptions:\n  --registry       Check registries in parallel for latest versions\n  --timeout MS     Per-check timeout, 100 to 30000 ms (default 5000)\n  --max-checks N   Most registry checks per run, 1 to 200 (default 50)\n  --strict         Also fail on ranged or unpinned entries\n  --json           Print a JSON report for scripts\n  --csv            Print a CSV report for spreadsheets\n  --help           Show this help\n  --version        Show the version\n\nExit codes: 0 clean, 1 duplicates or stale found (or ranged/unpinned\nwith --strict), 2 usage or read error.\n"
+}
+
+priv fn bad_config(message: str) -> Config {
+    Config {
+        inputs: [],
+        output: "table",
+        registry: false,
+        strict: false,
+        timeout_ms: 5000,
+        max_checks: 50,
+        help: false,
+        version: false,
+        error: message.clone(),
+    }
+}
+
+priv fn parse_range(text: str, low: u64, high: u64) -> Option<u64> {
+    let parsed = std.num.parse_u64(text.trim()) ?? 18446744073709551615
+    if parsed >= low && parsed <= high { .Some(parsed) } else { .None }
+}
+
+pub fn parse_args(args: Vec<str>) -> Config {
+    let inputs: Vec<str> = []
+    let output = "table"
+    let registry = false
+    let strict = false
+    let timeout_ms: u64 = 5000
+    let max_checks: u64 = 50
+    let help = false
+    let version = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            output = "json"
+        } else if arg == "--csv" {
+            output = "csv"
+        } else if arg == "--registry" {
+            registry = true
+        } else if arg == "--strict" {
+            strict = true
+        } else if arg == "--help" || arg == "-h" {
+            help = true
+        } else if arg == "--version" {
+            version = true
+        } else if arg == "--timeout" || arg.starts_with("--timeout=") {
+            let value = if arg == "--timeout" {
+                if i + 1 >= args.len() { return bad_config("--timeout needs a value in milliseconds") }
+                i += 1
+                args[i].clone()
+            } else { arg[10..arg.len()].clone() }
+            let parsed = parse_range(value, 100, 30000)
+            if parsed is .None { return bad_config("--timeout must be from 100 to 30000 ms") }
+            timeout_ms = parsed ?? 5000
+        } else if arg == "--max-checks" || arg.starts_with("--max-checks=") {
+            let value = if arg == "--max-checks" {
+                if i + 1 >= args.len() { return bad_config("--max-checks needs a value") }
+                i += 1
+                args[i].clone()
+            } else { arg[13..arg.len()].clone() }
+            let parsed = parse_range(value, 1, 200)
+            if parsed is .None { return bad_config("--max-checks must be from 1 to 200") }
+            max_checks = parsed ?? 50
+        } else if arg.starts_with("--") {
+            return bad_config("unknown option: $arg")
+        } else {
+            inputs.push(arg.clone())
+        }
+        i += 1
+    }
+    if inputs.is_empty() && !help && !version {
+        return bad_config("give at least one lockfile: package-lock.json, Cargo.lock or requirements.txt")
+    }
+    Config { inputs, output, registry, strict, timeout_ms, max_checks, help, version, error: "" }
+}
+
+pub fn classify(spec: str) -> str {
+    let s = spec.trim()
+    if s.is_empty() || s == "*" || s == "latest" {
+        "unpinned"
+    } else if s.contains("^") || s.contains("~") || s.contains(">") || s.contains("<") || s.contains("=") && !s.starts_with("==") || s.contains("|") || s.contains(" ") || s.contains("x") && s.contains(".") {
+        "range"
+    } else {
+        "pinned"
+    }
+}
+
+priv fn clean_version(spec: str) -> str {
+    let s = spec.trim()
+    if s.starts_with("==") {
+        s[2..s.len()].clone().trim()
+    } else if s.starts_with("=") {
+        s[1..s.len()].clone().trim()
+    } else {
+        s
+    }
+}
+
+pub fn major_of(version: str) -> u64 {
+    let v = version.trim()
+    let start: u64 = if v.starts_with("v") { 1 } else { 0 }
+    let end = v.find(".") ?? v.len()
+    if end <= start {
+        0
+    } else {
+        std.num.parse_u64(v[start..end]) ?? 0
+    }
+}
+
+priv fn make_dep(name: str, spec: str, ecosystem: str) -> Dep {
+    let kind = classify(spec)
+    Dep {
+        name: name.clone(),
+        version: if kind == "pinned" { clean_version(spec) } else { "" },
+        spec: spec.clone(),
+        kind,
+        ecosystem: ecosystem.clone(),
+        source: "",
+        latest: "",
+        stale: false,
+        note: "",
+    }
+}
+
+priv fn with_source(dep: Dep, source: str) -> Dep {
+    let owned = dep.clone()
+    owned.source = source.clone()
+    owned
+}
+
+priv fn quoted_after(line: str, marker: str) -> str {
+    let at = line.find(marker) ?? 18446744073709551615
+    if at > line.len() {
+        ""
+    } else {
+        let rest = line[at + marker.len()..line.len()]
+        let end = rest.find("\"") ?? rest.len()
+        rest[0..end].clone()
+    }
+}
+
+pub fn parse_package_lock(text: str, source: str) -> Vec<Dep> {
+    let deps: Vec<Dep> = []
+    let pending = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.contains("\"node_modules/") {
+            let full = quoted_after(line, "\"node_modules/")
+            let slash = full.find("/node_modules/") ?? 18446744073709551615
+            pending = if slash <= full.len() {
+                full[slash + 14..full.len()].clone()
+            } else {
+                full
+            }
+            if line.contains("\"version\":") {
+                let version = quoted_after(line, "\"version\": \"")
+                if !version.is_empty() {
+                    deps.push(with_source(make_dep(pending, version, "npm"), source))
+                    pending = ""
+                }
+            }
+        } else if !pending.is_empty() && line.starts_with("\"version\":") {
+            let version = quoted_after(line, "\"version\": \"")
+            if !version.is_empty() {
+                deps.push(with_source(make_dep(pending, version, "npm"), source))
+            }
+            pending = ""
+        }
+    }
+    move deps
+}
+
+pub fn parse_cargo_lock(text: str, source: str) -> Vec<Dep> {
+    let deps: Vec<Dep> = []
+    let name = ""
+    let in_package = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line == "[[package]]" {
+            in_package = true
+            name = ""
+        } else if line.starts_with("[[") {
+            in_package = false
+        } else if in_package && line.starts_with("name = \"") {
+            name = quoted_after(line, "name = \"")
+        } else if in_package && line.starts_with("version = \"") && !name.is_empty() {
+            let version = quoted_after(line, "version = \"")
+            deps.push(with_source(make_dep(name, version, "cargo"), source))
+            name = ""
+        }
+    }
+    move deps
+}
+
+priv fn is_name_char(c: u8) -> bool {
+    c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 95 || c == 46
+}
+
+pub fn parse_requirements(text: str, source: str) -> Vec<Dep> {
+    let deps: Vec<Dep> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("-") {
+            continue
+        }
+        let body = line.split(";")[0].trim()
+        let hash = body.find(" #") ?? body.len()
+        let clean = body[0..hash].clone().trim()
+        let i: u64 = 0
+        while i < clean.len() && is_name_char(clean.byte(i)) {
+            i += 1
+        }
+        if i == 0 {
+            continue
+        }
+        let name = clean[0..i].clone()
+        let rest = clean[i..clean.len()].clone().trim()
+        let spec = if rest.starts_with("[") {
+            let close = rest.find("]") ?? 0
+            rest[close + 1..rest.len()].clone().trim()
+        } else {
+            rest
+        }
+        deps.push(with_source(make_dep(name, spec, "pypi"), source))
+    }
+    move deps
+}
+
+pub fn detect_and_parse(text: str, source: str) -> Vec<Dep> {
+    if source.ends_with("Cargo.lock") || text.contains("[[package]]") {
+        parse_cargo_lock(text, source)
+    } else if source.ends_with(".json") || text.contains("\"lockfileVersion\"") {
+        parse_package_lock(text, source)
+    } else {
+        parse_requirements(text, source)
+    }
+}
+
+pub fn load_deps(inputs: Vec<str>) -> (Vec<Dep>, str) needs { std.sys.Fs } {
+    let all: Vec<Dep> = []
+    for input in inputs {
+        let text = try { std.sys.Fs.read_text(input)? } catch { std.sys.IoError { .. } => "\u{0}", std.Malformed { .. } => "\u{0}" }
+        if text.starts_with("\u{0}") {
+            return ([], "could not read lockfile: $input")
+        }
+        let deps = detect_and_parse(text, input)
+        if deps.is_empty() {
+            return ([], "no dependencies found in: $input")
+        }
+        for dep in deps {
+            all.push(dep.clone())
+        }
+    }
+    (move all, "")
+}
+
+pub fn duplicate_names(deps: Vec<Dep>) -> Vec<str> {
+    let names: Vec<str> = []
+    for dep in deps {
+        if dep.version.is_empty() {
+            continue
+        }
+        for other in deps {
+            if other.name == dep.name && other.ecosystem == dep.ecosystem && !other.version.is_empty() && other.version != dep.version && !names.contains(dep.name) {
+                names.push(dep.name.clone())
+            }
+        }
+    }
+    move names
+}
+
+priv fn compare_deps(a: Dep, b: Dep) -> Ordering {
+    if a.stale != b.stale {
+        if a.stale { .Less } else { .Greater }
+    } else {
+        std.text.cmp(a.name, b.name)
+    }
+}
+
+pub fn build_report(move deps: Vec<Dep>, registry_checked: u64) -> Report {
+    let dupes = duplicate_names(deps)
+    let unique_names: Vec<str> = []
+    let pinned: u64 = 0
+    let ranged: u64 = 0
+    let unpinned: u64 = 0
+    let stale: u64 = 0
+    for dep in deps {
+        let key = "${dep.ecosystem}/${dep.name}"
+        if !unique_names.contains(key) {
+            unique_names.push(key)
+        }
+        if dep.kind == "pinned" {
+            pinned += 1
+        } else if dep.kind == "range" {
+            ranged += 1
+        } else {
+            unpinned += 1
+        }
+        if dep.stale {
+            stale += 1
+        }
+    }
+    let sorted = move deps
+    sorted.sort_by { (a: Dep, b: Dep) -> Ordering => compare_deps(a, b) }
+    Report {
+        total: sorted.len(),
+        unique: unique_names.len(),
+        pinned,
+        ranged,
+        unpinned,
+        duplicate_names: dupes.len(),
+        stale,
+        registry_checked,
+        age_note: "lockfiles carry no publish dates; age unknown offline, stale is major-version lag with --registry",
+        deps: sorted,
+    }
+}
+
+pub fn report_failed(report: Report, strict: bool) -> bool {
+    report.duplicate_names > 0 || report.stale > 0 || strict && (report.ranged > 0 || report.unpinned > 0)
+}
+
+pub fn registry_url(dep: Dep) -> str {
+    if dep.ecosystem == "npm" {
+        "https://registry.npmjs.org/${dep.name}/latest"
+    } else if dep.ecosystem == "cargo" {
+        "https://crates.io/api/v1/crates/${dep.name}"
+    } else {
+        "https://pypi.org/pypi/${dep.name}/json"
+    }
+}
+
+pub fn extract_latest(ecosystem: str, body: str) -> str {
+    if ecosystem == "cargo" {
+        quoted_after(body, "\"max_version\":\"")
+    } else if ecosystem == "pypi" {
+        let info_at = body.find("\"info\"") ?? 0
+        let tail = body[info_at..body.len()].clone()
+        quoted_after(tail, "\"version\":\"")
+    } else {
+        quoted_after(body, "\"version\":\"")
+    }
+}
+
+pub fn check_one(dep: Dep, timeout_ms: u64) -> Dep needs { http.Client } {
+    if dep.version.is_empty() {
+        let skipped = dep.clone()
+        skipped.note = "no pinned version to compare"
+        return skipped
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    let options = http.RequestOptions {
+        headers: [("User-Agent", "depage/0.1.0")],
+        timeout: .Some(timeout),
+        max_response_bytes: .Some(262144),
+    }
+    let checked = dep.clone()
+    try {
+        let response = http.Client.get(registry_url(dep), options)?
+        if response.status < 200 || response.status >= 400 {
+            checked.note = "registry HTTP ${response.status}"
+            checked
+        } else {
+            let body = http.ClientResponse.text(response) ?? ""
+            let latest = extract_latest(dep.ecosystem, body)
+            checked.latest = latest.clone()
+            if latest.is_empty() {
+                checked.note = "latest version not found in registry reply"
+            } else if major_of(latest) > major_of(dep.version) {
+                checked.stale = true
+                checked.note = "major update available"
+            } else if latest != dep.version {
+                checked.note = "newer version available"
+            } else {
+                checked.note = "current"
+            }
+            checked
+        }
+    } catch {
+        e => {
+            checked.note = http.ClientError.describe(e)
+            checked
+        }
+    }
+}
+
+pub fn check_registry(move deps: Vec<Dep>, timeout_ms: u64, max_checks: u64) -> (Vec<Dep>, u64) needs { std.tasks.Tasks, http.Client } {
+    let jobs: Vec<(Dep, u64)> = []
+    let seen: Vec<str> = []
+    let rest: Vec<Dep> = []
+    for dep in deps {
+        let key = "${dep.ecosystem}/${dep.name}@${dep.version}"
+        if jobs.len() < max_checks && !dep.version.is_empty() && !seen.contains(key) {
+            seen.push(key)
+            jobs.push((dep.clone(), timeout_ms))
+        } else {
+            rest.push(dep.clone())
+        }
+    }
+    let checked_count = jobs.len()
+    let results = std.tasks.par_map(jobs.view_of(), { job => check_one(job.0, job.1) })
+    for dep in rest {
+        results.push(dep.clone())
+    }
+    (move results, checked_count)
+}
+
+pub fn format_table(report: Report) -> str {
+    let out = "depage: ${report.total} entries, ${report.unique} unique, ${report.pinned} pinned, ${report.ranged} ranged, ${report.unpinned} unpinned, ${report.duplicate_names} duplicated, ${report.stale} stale\n"
+    out.push("age: ${report.age_note}\n\n")
+    for dep in report.deps {
+        out.push(if dep.stale { "stale   " } else { "ok      " })
+        out.push("${dep.ecosystem}/${dep.name}")
+        out.push("  ")
+        out.push(if dep.spec.is_empty() { "(unpinned)" } else { dep.spec.clone() })
+        out.push("  ${dep.kind}")
+        if !dep.latest.is_empty() {
+            out.push("  latest ${dep.latest}")
+        }
+        if !dep.note.is_empty() {
+            out.push("  ${dep.note}")
+        }
+        out.push("\n")
+    }
+    move out
+}
+
+pub fn format_json(report: Report) -> str {
+    std.json.encode(report)
+}
+
+priv fn csv_cell(text: str) -> str {
+    let escaped = text.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+pub fn format_csv(report: Report) -> str {
+    let out = "ecosystem,name,version,spec,kind,latest,stale,source,note\n"
+    for dep in report.deps {
+        out.push(csv_cell(dep.ecosystem))
+        out.push(",")
+        out.push(csv_cell(dep.name))
+        out.push(",")
+        out.push(csv_cell(dep.version))
+        out.push(",")
+        out.push(csv_cell(dep.spec))
+        out.push(",${dep.kind},")
+        out.push(csv_cell(dep.latest))
+        out.push(if dep.stale { ",true," } else { ",false," })
+        out.push(csv_cell(dep.source))
+        out.push(",")
+        out.push(csv_cell(dep.note))
+        out.push("\n")
+    }
+    move out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let config = parse_args(std.os.args())
+        if !config.error.is_empty() {
+            std.sys.Stdio.eprintln("depage: ${config.error}\n")
+            std.sys.Stdio.eprintln(usage())
+            2
+        } else if config.help {
+            std.sys.Stdio.write_out(usage())?
+            0
+        } else if config.version {
+            std.sys.Stdio.write_out("depage 0.1.0\n")?
+            0
+        } else {
+            let loaded = load_deps(config.inputs)
+            if !loaded.1.is_empty() {
+                std.sys.Stdio.eprintln("depage: ${loaded.1}\n")
+                2
+            } else if config.registry {
+                let reactor_config = http.ClientReactorConfig.default()
+                provide { http.Client.Reactor(reactor_config) } {
+                    let checked = check_registry(loaded.0, config.timeout_ms, config.max_checks)
+                    let report = build_report(checked.0, checked.1)
+                    if config.output == "json" {
+                        std.sys.Stdio.write_out("${format_json(report)}\n")?
+                    } else if config.output == "csv" {
+                        std.sys.Stdio.write_out(format_csv(report))?
+                    } else {
+                        std.sys.Stdio.write_out(format_table(report))?
+                    }
+                    if report_failed(report, config.strict) { 1 } else { 0 }
+                }
+            } else {
+                let report = build_report(loaded.0, 0)
+                if config.output == "json" {
+                    std.sys.Stdio.write_out("${format_json(report)}\n")?
+                } else if config.output == "csv" {
+                    std.sys.Stdio.write_out(format_csv(report))?
+                } else {
+                    std.sys.Stdio.write_out(format_table(report))?
+                }
+                if report_failed(report, config.strict) { 1 } else { 0 }
+            }
+        }
+    }
+}
+
+test "parse defaults and options" {
+    let config = parse_args(["--registry", "--strict", "--json", "package-lock.json"])
+    assert config.error.is_empty()
+    assert config.registry
+    assert config.strict
+    assert config.output == "json"
+    assert !parse_args([]).error.is_empty()
+    assert !parse_args(["--timeout", "50", "Cargo.lock"]).error.is_empty()
+    assert !parse_args(["--nope", "Cargo.lock"]).error.is_empty()
+}
+
+test "classify pinned range unpinned" {
+    assert classify("1.2.3") == "pinned"
+    assert classify("==2.0.1") == "pinned"
+    assert classify("^1.2.3") == "range"
+    assert classify(">=2,<3") == "range"
+    assert classify("") == "unpinned"
+    assert classify("*") == "unpinned"
+    assert major_of("v3.1.0") == 3
+    assert major_of("0.9.9") == 0
+}
+
+test "parse package-lock nested duplicates" {
+    let text = "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": { \"name\": \"app\" },\n    \"node_modules/lodash\": {\n      \"version\": \"4.17.21\"\n    },\n    \"node_modules/a/node_modules/lodash\": {\n      \"version\": \"3.10.1\"\n    },\n    \"node_modules/@scope/pkg\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n"
+    let deps = parse_package_lock(text, "package-lock.json")
+    assert deps.len() == 3
+    assert deps[0].name == "lodash"
+    assert deps[1].version == "3.10.1"
+    assert deps[2].name == "@scope/pkg"
+    assert duplicate_names(deps).len() == 1
+}
+
+test "parse cargo lock" {
+    let text = "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\n\n[[package]]\nname = \"tokio\"\nversion = \"1.35.0\"\n"
+    let deps = parse_cargo_lock(text, "Cargo.lock")
+    assert deps.len() == 2
+    assert deps[0].name == "serde"
+    assert deps[1].ecosystem == "cargo"
+    assert deps[0].kind == "pinned"
+}
+
+test "parse requirements pinned range unpinned" {
+    let text = "# comment\nrequests==2.31.0\nflask>=2.0,<3\nnumpy\nuvicorn[standard]==0.25.0 ; python_version >= \"3.8\"\n-r other.txt\n"
+    let deps = parse_requirements(text, "requirements.txt")
+    assert deps.len() == 4
+    assert deps[0].kind == "pinned"
+    assert deps[0].version == "2.31.0"
+    assert deps[1].kind == "range"
+    assert deps[2].kind == "unpinned"
+    assert deps[3].name == "uvicorn"
+}
+
+test "report counts and strict failure" {
+    let deps = parse_requirements("a==1.0.0\nb>=2\nc\n", "requirements.txt")
+    let report = build_report(deps, 0)
+    assert report.total == 3
+    assert report.pinned == 1
+    assert report.ranged == 1
+    assert report.unpinned == 1
+    assert !report_failed(report, false)
+    assert report_failed(report, true)
+    assert format_table(report).contains("age unknown")
+    assert format_json(report).contains("\"duplicate_names\"")
+    assert format_csv(report).contains("ecosystem,name,version")
+}
+
+test "extract latest from registry replies" {
+    assert extract_latest("npm", "{\"name\":\"lodash\",\"version\":\"4.17.21\"}") == "4.17.21"
+    assert extract_latest("cargo", "{\"crate\":{\"max_version\":\"1.0.210\"}}") == "1.0.210"
+    assert extract_latest("pypi", "{\"info\":{\"name\":\"requests\",\"version\":\"2.32.0\"}}") == "2.32.0"
+    assert registry_url(make_dep("lodash", "4.0.0", "npm")).contains("registry.npmjs.org/lodash/latest")
+}
+
+test "registry check uses stub, flags stale major" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/lodash/latest", 200, "{\"version\":\"5.0.0\"}")
+        http.ClientStubCtrl.on_get("/react/latest", 200, "{\"version\":\"18.2.0\"}")
+        let old = check_one(make_dep("lodash", "4.17.21", "npm"), 2000)
+        assert old.stale
+        assert old.latest == "5.0.0"
+        let current = check_one(make_dep("react", "18.2.0", "npm"), 2000)
+        assert !current.stale
+        assert current.note == "current"
+    }
+}
+
+test "memfs load proves fs effect without disk" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("requirements.txt", "requests==2.31.0\nflask>=2\n")?
+        let loaded = load_deps(["requirements.txt"])
+        assert loaded.1.is_empty()
+        assert loaded.0.len() == 2
+    }
+}
+
+test "property counts always sum to total" (seed: u64, mut random: std.Tape) {
+    let text = ""
+    let expected_pinned: u64 = 0
+    for i in 0..12u64 {
+        let pick = random.pick(3)
+        if pick == 0 {
+            text.push("pkg$i==1.0.$seed\n")
+            expected_pinned += 1
+        } else if pick == 1 {
+            text.push("pkg$i>=2\n")
+        } else {
+            text.push("pkg$i\n")
+        }
+    }
+    let report = build_report(parse_requirements(text, "requirements.txt"), 0)
+    assert report.total == 12
+    assert report.pinned == expected_pinned
+    assert report.pinned + report.ranged + report.unpinned == report.total
+}
